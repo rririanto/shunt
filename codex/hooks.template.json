@@ -1,0 +1,18 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^(Read|read_file|view)$",
+        "hooks": [
+          { "type": "command", "command": "\"__SHUNT_ROOT__/hooks/check-file-size\"", "timeout": 10 }
+        ]
+      },
+      {
+        "matcher": "^(Bash|shell|exec_command|local_shell)$",
+        "hooks": [
+          { "type": "command", "command": "\"__SHUNT_ROOT__/hooks/check-bash-read\"", "timeout": 10 }
+        ]
+      }
+    ]
+  }
+}

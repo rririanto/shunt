@@ -1,0 +1,91 @@
+#!/bin/bash
+# Block full-file reads on large files across Antigravity (read_file),
+# OpenAI Codex (Read), and Claude Code (Read), redirecting to bulk-reader.
+
+. "$(cd "$(dirname "$0")" && pwd)/lib/hook-io.sh"
+
+MIN_LINES="$(shunt_min_lines)"
+MAX_DIRECT_BYTES="$(shunt_max_direct_bytes)"
+
+input=$(cat)
+
+# Extract host + fields in a single jq pass
+IFS=$'\x1f' read -r host cwd file_path offset limit start_line end_line byte_offset < <(
+  printf '%s' "$input" | jq -r '[
+    (if (.hookEventName != null or .toolCall != null) then "antigravity"
+     elif (.turn_id != null or .hook_event_name != null) then "codex"
+     else "claude" end),
+    (.cwd // ""),
+    (.toolCall.args.Path // .tool_input.file_path // .tool_input.path // ""),
+    (.tool_input.offset | if . == null then "" else tostring end),
+    (.tool_input.limit | if . == null then "" else tostring end),
+    (.toolCall.args.StartLine | if . == null then "" else tostring end),
+    (.toolCall.args.EndLine | if . == null then "" else tostring end),
+    (.toolCall.args.ByteOffset | if . == null then "" else tostring end)
+  ] | join("\u001f")' 2>/dev/null || printf 'claude\x1f\x1f\x1f\x1f\x1f\x1f\x1f\n'
+)
+
+# Child workers spawned by shunt set SHUNT_BYPASS=1 so they never self-block
+if [ "${SHUNT_BYPASS:-0}" = "1" ]; then
+  shunt_allow "$host"
+  exit 0
+fi
+
+# Allow targeted offset/limit/ByteOffset reads
+if [ -n "$offset" ] || [ -n "$limit" ] || [ -n "$byte_offset" ]; then
+  shunt_allow "$host"
+  exit 0
+fi
+
+resolved_path="$(shunt_resolve_path "$file_path" "$cwd")"
+
+# Allow if file doesn't exist or path is empty (let the read tool surface its normal error)
+if [ -z "$resolved_path" ] || [ ! -f "$resolved_path" ]; then
+  shunt_allow "$host"
+  exit 0
+fi
+
+lines=$(wc -l < "$resolved_path" 2>/dev/null | tr -d ' ' || echo "0")
+bytes=$(wc -c < "$resolved_path" 2>/dev/null | tr -d ' ' || echo "0")
+
+# Antigravity read_file targeted line range (StartLine / EndLine):
+# allow surgical ranges <= MIN_LINES; block oversized ranges on large files.
+if [ -n "$start_line" ] || [ -n "$end_line" ]; then
+  s="${start_line:-1}"
+  case "$s" in ''|*[!0-9]*) s=1 ;; esac
+  [ "$s" -lt 1 ] && s=1
+
+  if [ -n "$end_line" ]; then
+    e="$end_line"
+    case "$e" in ''|*[!0-9]*) e="$s" ;; esac
+  else
+    e=$(( s + 799 ))
+  fi
+  if [ "$lines" -gt 0 ] && [ "$e" -gt "$lines" ]; then
+    e="$lines"
+  fi
+
+  span=$(( e - s + 1 ))
+  if [ "$span" -le "$MIN_LINES" ]; then
+    shunt_allow "$host"
+    exit 0
+  fi
+
+  if [ "$lines" -gt "$MIN_LINES" ]; then
+    shunt_block "$host" "File is ${lines} lines and requested range (${s}-${e}, ${span} lines) exceeds ${MIN_LINES} lines. Delegate full-file questions via \"${SHUNT_BULK_READ_CMD}\" --question \"<question>\" --paths \"${resolved_path}\" (bulk-reader skill), or narrow StartLine/EndLine to <= ${MIN_LINES} lines for surgical edits."
+    exit 0
+  fi
+fi
+
+# Allow small files (both under line threshold and under byte threshold for minified 1-liners)
+if [ "$lines" -le "$MIN_LINES" ] && [ "$bytes" -le "$MAX_DIRECT_BYTES" ]; then
+  shunt_allow "$host"
+  exit 0
+fi
+
+if [ "$lines" -le "$MIN_LINES" ] && [ "$bytes" -gt "$MAX_DIRECT_BYTES" ]; then
+  shunt_block "$host" "File is ${bytes} bytes (~$((bytes / 4)) tokens, minified/dense) exceeding ${MAX_DIRECT_BYTES} bytes. Delegate via \"${SHUNT_BULK_READ_CMD}\" --question \"<question>\" --paths \"${resolved_path}\" (bulk-reader skill) instead of loading it into context."
+  exit 0
+fi
+
+shunt_block "$host" "File is ${lines} lines (threshold: ${MIN_LINES}). Delegate this read via \"${SHUNT_BULK_READ_CMD}\" --question \"<question>\" --paths \"${resolved_path}\" (bulk-reader skill) instead of reading it directly. If you need exact lines for editing, re-read with a targeted line range (<= ${MIN_LINES} lines)."

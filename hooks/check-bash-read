@@ -1,0 +1,179 @@
+#!/bin/bash
+# Block shell commands that dump large files into context across Antigravity
+# (run_command), OpenAI Codex (Bash), and Claude Code (Bash).
+# Catches cat/head/tail/less/more/bat/nl and oversized sed -n slices.
+
+. "$(cd "$(dirname "$0")" && pwd)/lib/hook-io.sh"
+
+MIN_LINES="$(shunt_min_lines)"
+PEEK_LINES="${SHUNT_PEEK_LINES:-50}"
+case "$PEEK_LINES" in ''|*[!0-9]*) PEEK_LINES=50 ;; esac
+
+input=$(cat)
+
+IFS=$'\x1f' read -r host cwd command < <(
+  printf '%s' "$input" | jq -r '[
+    (if (.hookEventName != null or .toolCall != null) then "antigravity"
+     elif (.turn_id != null or .hook_event_name != null) then "codex"
+     else "claude" end),
+    (.cwd // ""),
+    ((.toolCall.args.CommandLine // .tool_input.command // .tool_input.cmd // "")
+      | if type == "array" then
+          (if (length >= 3 and (.[0] | test("(^|/)(ba|z)?sh$")) and (.[1] | test("^-l?c$"))) then .[2] else join(" ") end)
+        else tostring end
+      | gsub("[\u001f\n]"; " "))
+  ] | join("\u001f")' 2>/dev/null || printf 'claude\x1f\x1f\n'
+)
+
+if [ "${SHUNT_BYPASS:-0}" = "1" ] || [ -z "$command" ]; then
+  shunt_allow "$host"
+  exit 0
+fi
+
+# Never block shunt's own delegation scripts
+case "$command" in
+  *bulk-read*|*code-write*)
+    shunt_allow "$host"
+    exit 0
+    ;;
+esac
+
+# Skip output redirections (cat file > out) — not reading into model context
+if printf '%s\n' "$command" | grep -qE '>'; then
+  shunt_allow "$host"
+  exit 0
+fi
+
+# Strip optional leading `cd <dir> &&` so relative paths still resolve cleanly
+trimmed="$command"
+if [[ "$trimmed" =~ ^[[:space:]]*cd[[:space:]]+([^\&\;]+)\&\&[[:space:]]*(.+)$ ]]; then
+  cd_target="${BASH_REMATCH[1]}"
+  cd_target="${cd_target#"${cd_target%%[![:space:]]*}"}"
+  cd_target="${cd_target%"${cd_target##*[![:space:]]}"}"
+  cd_target="${cd_target#\"}" ; cd_target="${cd_target%\"}"
+  cd_target="${cd_target#\'}" ; cd_target="${cd_target%\'}"
+  cwd="$(shunt_resolve_path "$cd_target" "$cwd")"
+  trimmed="${BASH_REMATCH[2]}"
+fi
+
+# Check piped commands:
+# - Allow targeted filter pipes (`cat f | grep`, `cat f | wc`, etc.)
+# - Catch Codex's common `nl -ba file | sed -n '1,600p'` / `cat file | sed -n '1,600p'` pattern
+if printf '%s\n' "$trimmed" | grep -qE '\|'; then
+  if [[ "$trimmed" =~ ^[[:space:]]*(cat|nl)([[:space:]]+-[^[:space:]\|]+)*[[:space:]]+([^\|]+)\|[[:space:]]*sed[[:space:]]+-n[[:space:]]+[\'\"]?([0-9]+),([0-9]+|\$)p[\'\"]?[[:space:]]*$ ]]; then
+    raw_file="${BASH_REMATCH[3]}"
+    raw_file="${raw_file#"${raw_file%%[![:space:]]*}"}"
+    raw_file="${raw_file%"${raw_file##*[![:space:]]}"}"
+    raw_file="${raw_file#\"}" ; raw_file="${raw_file%\"}"
+    raw_file="${raw_file#\'}" ; raw_file="${raw_file%\'}"
+    s="${BASH_REMATCH[4]}"
+    e_raw="${BASH_REMATCH[5]}"
+    resolved="$(shunt_resolve_path "$raw_file" "$cwd")"
+    if [ -n "$resolved" ] && [ -f "$resolved" ]; then
+      lines=$(wc -l < "$resolved" 2>/dev/null | tr -d ' ' || echo "0")
+      if [ "$lines" -gt "$MIN_LINES" ]; then
+        [ "$e_raw" = "$" ] && e="$lines" || e="$e_raw"
+        [ "$e" -gt "$lines" ] && e="$lines"
+        span=$(( e - s + 1 ))
+        if [ "$span" -gt "$MIN_LINES" ]; then
+          shunt_block "$host" "File is ${lines} lines and piped sed slice (${s}-${e}, ${span} lines) exceeds ${MIN_LINES} lines. Delegate via \"${SHUNT_BULK_READ_CMD}\" --question \"<question>\" --paths \"${resolved}\" (bulk-reader skill), or slice <= ${MIN_LINES} lines."
+          exit 0
+        fi
+      fi
+    fi
+  fi
+  shunt_allow "$host"
+  exit 0
+fi
+
+# Catch direct `sed -n '1,600p' <file>` (Codex's primary file-reading idiom)
+if [[ "$trimmed" =~ ^[[:space:]]*sed[[:space:]]+-n[[:space:]]+[\'\"]?([0-9]+),([0-9]+|\$)p[\'\"]?[[:space:]]+(.+)$ ]]; then
+  s="${BASH_REMATCH[1]}"
+  e_raw="${BASH_REMATCH[2]}"
+  raw_file="${BASH_REMATCH[3]}"
+  raw_file="${raw_file#"${raw_file%%[![:space:]]*}"}"
+  raw_file="${raw_file%"${raw_file##*[![:space:]]}"}"
+  raw_file="${raw_file#\"}" ; raw_file="${raw_file%\"}"
+  raw_file="${raw_file#\'}" ; raw_file="${raw_file%\'}"
+  resolved="$(shunt_resolve_path "$raw_file" "$cwd")"
+  if [ -n "$resolved" ] && [ -f "$resolved" ]; then
+    lines=$(wc -l < "$resolved" 2>/dev/null | tr -d ' ' || echo "0")
+    if [ "$lines" -gt "$MIN_LINES" ]; then
+      [ "$e_raw" = "$" ] && e="$lines" || e="$e_raw"
+      [ "$e" -gt "$lines" ] && e="$lines"
+      span=$(( e - s + 1 ))
+      if [ "$span" -gt "$MIN_LINES" ]; then
+        shunt_block "$host" "File is ${lines} lines and sed slice (${s}-${e}, ${span} lines) exceeds ${MIN_LINES} lines. Delegate via \"${SHUNT_BULK_READ_CMD}\" --question \"<question>\" --paths \"${resolved}\" (bulk-reader skill), or slice <= ${MIN_LINES} lines."
+        exit 0
+      fi
+    fi
+  fi
+  shunt_allow "$host"
+  exit 0
+fi
+
+# Catch cat / head / tail / less / more / bat / nl on large files
+file_path=""
+explicit_count=""
+if printf '%s\n' "$trimmed" | grep -qE '^[[:space:]]*(cat|head|tail|less|more|bat|nl)[[:space:]]+'; then
+  cmd_name=$(printf '%s\n' "$trimmed" | sed -E 's/^[[:space:]]*(cat|head|tail|less|more|bat|nl)[[:space:]]+.*/\1/')
+  args=$(printf '%s\n' "$trimmed" | sed -E 's/^[[:space:]]*(cat|head|tail|less|more|bat|nl)[[:space:]]+//')
+
+  expect_num=false
+  # shellcheck disable=SC2086
+  for arg in $args; do
+    if [ "$expect_num" = true ]; then
+      expect_num=false
+      clean_num="${arg#+}"
+      case "$clean_num" in
+        ''|*[!0-9]*) ;;
+        *) explicit_count="$clean_num" ;;
+      esac
+      continue
+    fi
+    case "$arg" in
+      -n|-c|--lines|--bytes)
+        if [ "$cmd_name" = "head" ] || [ "$cmd_name" = "tail" ]; then
+          expect_num=true
+        fi
+        continue
+        ;;
+      -n[0-9]*|--lines=[0-9]*)
+        num_part="${arg#-n}"
+        num_part="${num_part#--lines=}"
+        explicit_count="$num_part"
+        continue
+        ;;
+      -[0-9]*)
+        explicit_count="${arg#-}"
+        continue
+        ;;
+      -*)
+        continue
+        ;;
+      *)
+        file_path=$(printf '%s' "$arg" | tr -d '"'"'")
+        break
+        ;;
+    esac
+  done
+fi
+
+# Allow tiny explicit `-n <N>` peeks (e.g. `head -n 5 file` / `tail -n 20 file`)
+if [ -n "$explicit_count" ] && printf '%s\n' "$trimmed" | grep -qE '(^|[[:space:]])(-n|--lines)'; then
+  if [ "$explicit_count" -le "$PEEK_LINES" ]; then
+    shunt_allow "$host"
+    exit 0
+  fi
+fi
+
+resolved_path="$(shunt_resolve_path "$file_path" "$cwd")"
+[ -z "$resolved_path" ] && { shunt_allow "$host"; exit 0; }
+[ ! -f "$resolved_path" ] && { shunt_allow "$host"; exit 0; }
+
+lines=$(wc -l < "$resolved_path" 2>/dev/null | tr -d ' ' || echo "0")
+if [ "$lines" -gt "$MIN_LINES" ]; then
+  shunt_block "$host" "File is ${lines} lines (threshold: ${MIN_LINES}). Delegate this read via \"${SHUNT_BULK_READ_CMD}\" --question \"<question>\" --paths \"${resolved_path}\" (bulk-reader skill) instead of ${cmd_name:-cat/head/tail}."
+else
+  shunt_allow "$host"
+fi

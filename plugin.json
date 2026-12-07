@@ -1,0 +1,13 @@
+{
+  "name": "shunt",
+  "displayName": "Shunt",
+  "version": "0.3.0",
+  "description": "Saves tokens by blocking full reads of large files and shunting bulk reading and boilerplate generation to a cheap worker model (agy, codex, API, or Ollama). Port of Spotify's shunt plugin.",
+  "author": { "name": "Ported from Spotify portal-ai-plugins" },
+  "repository": "https://github.com/spotify/portal-ai-plugins",
+  "suggestedPrompts": [
+    "Summarize what this large file does using bulk-reader",
+    "Generate tests for this service with code-writer, matching the existing test file",
+    "Which functions across these files touch the database?"
+  ]
+}

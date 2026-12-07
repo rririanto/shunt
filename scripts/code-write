@@ -1,0 +1,65 @@
+#!/bin/bash
+# Delegate boilerplate code generation to a lightweight worker model
+# Usage: code-write --spec "write tests for UserService" --reference ref.test.ts [--target out.test.ts]
+
+. "$(cd "$(dirname "$0")" && pwd)/lib/shunt.sh"
+
+MODE_NAME="code-writer"
+
+spec=""
+reference=""
+target=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --spec)      spec="$2"; shift 2 ;;
+    --reference) reference="$2"; shift 2 ;;
+    --target)    target="$2"; shift 2 ;;
+    -h|--help)
+      echo "Usage: code-write --spec \"<spec>\" --reference <ref-file> [--target <output-file>]"
+      exit 0
+      ;;
+    *)           shift ;;
+  esac
+done
+
+if [ -z "$spec" ]; then
+  echo "Error: --spec is required" >&2
+  exit 1
+fi
+
+if [ -z "$reference" ]; then
+  echo "Error: --reference is required — pass a file whose patterns the output should match." >&2
+  echo "For a follow-up, reference the file the previous call just generated." >&2
+  exit 1
+fi
+
+if [ ! -f "$reference" ] || [ ! -r "$reference" ]; then
+  echo "Error: reference file not found or unreadable: $reference" >&2
+  exit 1
+fi
+
+shunt_preflight || exit 1
+shunt_tmpfile message_file || exit 1
+shunt_tmpfile answer_file || exit 1
+
+{
+  printf 'Spec: %s\n\n<reference path="%s">\n' "$spec" "$reference"
+  cat "$reference"
+  printf '\n</reference>\n'
+} > "$message_file"
+
+shunt_invoke "$MODE_NAME" "$message_file" > "$answer_file" || exit 1
+
+# Strip enclosing markdown code fences if the worker emitted them despite instructions
+clean=$(sed '/^```/d' "$answer_file")
+
+if [ -n "$target" ]; then
+  mkdir -p "$(dirname "$target")"
+  printf '%s\n' "$clean" > "$target"
+  echo "Wrote $(wc -l < "$target" | tr -d ' ') lines to $target" >&2
+else
+  printf '%s\n' "$clean"
+fi
+
+echo "[shunt: delegated to $MODE_NAME | backend=${SHUNT_LAST_BACKEND:-auto}]" >&2
